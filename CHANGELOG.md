@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## Unreleased
 
 ### Added
+- **Dictation without an OpenAI key.** The mic can use a small speech model on the computer kwant runs on, and shows the words while you speak, on your phone too. Press the mic to be asked whether to install it (57 MB, plus whisper.cpp), or do it in Settings › This space › Apps & accounts › Dictation. Nothing installs by itself, recordings stay on that computer, and Remove goes back to the key
 - **llama.cpp and vLLM in the server list.** Adding a server now fills in their addresses next to LM Studio's, and "Pick one to start" has "Use your own model server", so kwant can start with no cloud account
 
 ### Fixed
