@@ -450,19 +450,25 @@ pub fn effort_floor(plan: &DeliveryPlan, effort: &str) -> Option<&'static str> {
     (needs_balanced(plan) && low).then_some("medium")
 }
 
-/// Whether `bot` plans the work for others, so it earns the deepest model; they run on the balanced
-/// one ([`super::fallback::brief_effort`]). The analyzer's `plan` says who does what. Without one (it
-/// needs a Claude API key) it is a team's lead with more than a short `message` that isn't a question.
-/// Never for a "low" message: a greeting needs no plan.
-pub fn plans_for_others(plan: Option<&DeliveryPlan>, bot: &str, leads: bool, message: &str, effort: &str) -> bool {
-    effort == "medium"
-        && match plan.filter(|p| p.source == PlanSource::Analyzer) {
-            Some(plan) => matches!(role_of(plan, bot), Role::Replier { helpers, .. } if !helpers.is_empty()),
-            None => {
-                let own = crate::drivers::own_text(message);
-                leads && !super::fallback::is_short(own) && keyword_plan(own, &[]).kind != Deliverable::Explain
-            }
+/// The effort for `bot` when it plans the work for others, one step above `effort`: "high", or
+/// "xhigh" for a request that is hard itself. Both run on the deepest model; the others do their
+/// parts on what it says ([`super::runs_on`]). The analyzer's `plan` says who does what. Without one
+/// (it needs a Claude API key) it is a team's lead with more than a short `message` that isn't a
+/// question. `None` for a "low" message: a greeting needs no plan.
+pub fn planning_effort(plan: Option<&DeliveryPlan>, bot: &str, leads: bool, message: &str, effort: &str) -> Option<&'static str> {
+    let raised = match effort {
+        "medium" => "high",
+        "high" => "xhigh",
+        _ => return None,
+    };
+    let plans = match plan.filter(|p| p.source == PlanSource::Analyzer) {
+        Some(plan) => matches!(role_of(plan, bot), Role::Replier { helpers, .. } if !helpers.is_empty()),
+        None => {
+            let own = crate::drivers::own_text(message);
+            leads && !super::fallback::is_short(own) && keyword_plan(own, &[]).kind != Deliverable::Explain
         }
+    };
+    plans.then_some(raised)
 }
 
 /// Makes `answering` (the bot the chat really routed this message to) the first in `who`, the

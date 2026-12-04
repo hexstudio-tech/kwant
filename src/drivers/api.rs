@@ -131,6 +131,42 @@ fn is_anthropic(url: &str) -> bool {
     url.ends_with("/v1/messages")
 }
 
+/// How `url`'s provider is told the effort, as a field of the request, for the providers whose docs
+/// say how. `None` for the rest (Mistral, Ollama, other servers) and for models known to refuse it:
+/// those run at their own default.
+fn effort_field(url: &str, model: &str, effort: &str) -> Option<(&'static str, Value)> {
+    use super::engines::{effort_for_model, version};
+    let known = effort_for_model(effort, Some(model));
+    match provider_name(url).as_str() {
+        "Anthropic" => {
+            let takes_it = version(model, "claude-opus-").is_some_and(|v| v >= (4, 5))
+                || version(model, "claude-sonnet-").is_some_and(|v| v >= (4, 6))
+                || ["claude-haiku-", "claude-fable-"].iter().any(|f| version(model, f).is_some_and(|v| v >= (5, 0)));
+            takes_it.then(|| ("output_config", json!({"effort": known})))
+        }
+        "OpenAI" => version(model, "gpt-").is_some_and(|v| v >= (5, 0)).then(|| ("reasoning_effort", json!(known))),
+        "xAI" => version(model, "grok-").is_some_and(|v| ((4, 5)..(4, 20)).contains(&v)).then(|| ("reasoning_effort", json!(known))),
+        // It brings a level the model doesn't have to the nearest one. "medium" would turn reasoning on
+        // for models that don't reason unless asked, so there the model keeps its default
+        "OpenRouter" => ["low", "high", "xhigh"].contains(&effort).then(|| ("reasoning", json!({"effort": effort}))),
+        _ => None,
+    }
+}
+
+/// Whether the provider refused the request for its effort: it is sent again without (a model that
+/// doesn't take one, or not together with tools).
+fn refused_effort(e: &ApiError) -> bool {
+    let says = e.message.to_lowercase();
+    matches!(e.status, Some(400 | 422)) && ["effort", "reasoning", "output_config"].iter().any(|w| says.contains(w))
+}
+
+fn without_effort(body: &mut Value, effort: &mut Option<(&'static str, Value)>, why: &ApiError) {
+    tracing::info!(error = %why, "the model refused the effort; sending without it");
+    if let (Some((field, _)), Some(body)) = (effort.take(), body.as_object_mut()) {
+        body.remove(field);
+    }
+}
+
 /// Who a model call to `url` goes to, in words a person knows: Anthropic, OpenAI, xAI, Mistral,
 /// OpenRouter, or Ollama on its usual port (11434); else the address's host, with its port when it has one.
 pub(crate) fn provider_name(url: &str) -> String {
@@ -1139,6 +1175,8 @@ struct ChatRequest<'a> {
     model: &'a str,
     temperature: f64,
     max_tokens: i64,
+    /// The effort as this provider takes it (see [`effort_field`]).
+    effort: Option<(&'static str, Value)>,
     /// Model calls allowed this turn; each round of MCP tool calls costs one.
     max_calls: usize,
     /// The turn's own prompt: tools it names are sent in full (see [`tool_menu`]).
@@ -1467,6 +1505,8 @@ impl ApiDriver {
         let mut wire_ids = WireIds::for_request(request.url, request.model);
         let max_calls = request.max_calls.max(1);
         let mut tokens = 0usize;
+        // Gone for the rest of the turn once the provider refuses it
+        let mut effort = request.effort.clone();
         if request.stream && tools.is_empty() {
             let mut body = if is_anthropic(request.url) {
                 anthropic_body(request.model, &messages, request.max_tokens)
@@ -1479,7 +1519,16 @@ impl ApiDriver {
                 })
             };
             body["stream"] = json!(true);
-            let resp = self.with_retry(|| self.send_chat(request, &body)).await?;
+            if let Some((field, value)) = &effort {
+                body[*field] = value.clone();
+            }
+            let resp = match self.with_retry(|| self.send_chat(request, &body)).await {
+                Err(e) if effort.is_some() && refused_effort(&e) => {
+                    without_effort(&mut body, &mut effort, &e);
+                    self.with_retry(|| self.send_chat(request, &body)).await?
+                }
+                sent => sent?,
+            };
             let (text, usage) = stream_reply(resp, is_anthropic(request.url), event_tx).await;
             if let Some(u) = usage {
                 u.log(request.model);
@@ -1492,7 +1541,7 @@ impl ApiDriver {
             if trimmed > 0 {
                 tracing::info!("API turn: trimmed {trimmed} older tool results ({saved} bytes) before model call {}", round + 1);
             }
-            let body = if is_anthropic(request.url) {
+            let mut body = if is_anthropic(request.url) {
                 let mut body = anthropic_body(request.model, &messages, request.max_tokens);
                 if !tools.is_empty() {
                     body["tools"] = json!(anthropic_tools(tools));
@@ -1514,7 +1563,15 @@ impl ApiDriver {
                 }
                 body
             };
-            let reply = match self.post_with_retry(request, &body).await {
+            if let Some((field, value)) = &effort {
+                body[*field] = value.clone();
+            }
+            let mut sent = self.post_with_retry(request, &body).await;
+            if let Some(e) = sent.as_ref().err().filter(|e| effort.is_some() && refused_effort(e)) {
+                without_effort(&mut body, &mut effort, e);
+                sent = self.post_with_retry(request, &body).await;
+            }
+            let reply = match sent {
                 Ok(v) => v,
                 Err(e) if round == 0 => return Err(e),
                 Err(e) => {
@@ -1658,12 +1715,6 @@ impl Driver for ApiDriver {
             let anthropic = is_anthropic(&url);
             let effort_owned = input.effort_level.clone().unwrap_or_else(|| "medium".into());
             let effort = effort_owned.as_str();
-            let max_tokens = match effort {
-                "low" => 512,
-                "high" => 4096,
-                _ => input.kwant.max_tokens,
-            };
-
             if custom && input.model.is_none() {
                 return Err(DriverError::Execution(
                     "This Custom API account has no model to run: enter a model id for it under Settings › This space › Accounts, or pin one on the bot (\"custom:<model>\").".into(),
@@ -1672,6 +1723,13 @@ impl Driver for ApiDriver {
             let model = match api_model_name(target_model, input.model.as_deref(), &url, api_key.as_deref(), effort).await {
                 Ok(m) => m,
                 Err(why) => return Err(DriverError::Execution(why)),
+            };
+            let effort_field = effort_field(&url, &model, effort);
+            // What the model thinks counts too, so a set effort needs room for it and the reply
+            let max_tokens = match (effort, &effort_field) {
+                ("high" | "xhigh", Some(_)) => input.kwant.max_tokens.max(16_000),
+                ("high" | "xhigh", None) => input.kwant.max_tokens.max(4096),
+                _ => input.kwant.max_tokens,
             };
             let mut self_failed = false;
             let session = match input.mcp.as_ref() {
@@ -1705,6 +1763,7 @@ impl Driver for ApiDriver {
                 model: &model,
                 temperature: input.kwant.temperature,
                 max_tokens,
+                effort: effort_field,
                 max_calls: mcp.map(|c| c.max_tool_iterations).unwrap_or(1),
                 prompt: &input.prompt,
                 stream: custom,
@@ -2060,11 +2119,57 @@ mod tests {
             model: "claude",
             temperature: 0.7,
             max_tokens: 100,
+            effort: None,
             max_calls: 1,
             prompt: "",
             stream: false,
             record: None,
             turn_usage: Default::default(),
+        }
+    }
+
+    #[test]
+    fn each_provider_is_told_the_effort_its_own_way() {
+        let claude = "https://api.anthropic.com/v1/messages";
+        let openai = "https://api.openai.com/v1/chat/completions";
+        let xai = "https://api.x.ai/v1/chat/completions";
+        let router = "https://openrouter.ai/api/v1/chat/completions";
+        for (url, model, effort, want) in [
+            (claude, "claude-opus-5-5", "xhigh", Some(("output_config", json!({"effort": "xhigh"})))),
+            (claude, "claude-haiku-5-5", "high", Some(("output_config", json!({"effort": "high"})))),
+            (claude, "claude-opus-4-6", "xhigh", Some(("output_config", json!({"effort": "high"})))),
+            (claude, "claude-haiku-4-5", "high", None),
+            (claude, "claude-sonnet-4-5-20250929", "low", None),
+            (openai, "gpt-6.1-sol", "xhigh", Some(("reasoning_effort", json!("xhigh")))),
+            (openai, "gpt-5.1", "xhigh", Some(("reasoning_effort", json!("high")))),
+            (openai, "gpt-4.1", "high", None),
+            (xai, "grok-4.6", "xhigh", Some(("reasoning_effort", json!("xhigh")))),
+            (xai, "grok-4.5", "xhigh", Some(("reasoning_effort", json!("high")))),
+            (xai, "grok-4.20-multi-agent", "high", None),
+            (router, "deepseek/deepseek-v4-pro", "high", Some(("reasoning", json!({"effort": "high"})))),
+            (router, "qwen/qwen3-max", "medium", None),
+            ("https://api.mistral.ai/v1/chat/completions", "mistral-large-latest", "high", None),
+            ("http://localhost:8080/v1/chat/completions", "ornith", "high", None),
+        ] {
+            assert_eq!(effort_field(url, model, effort), want, "{model} {effort}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_effort_is_sent_again_without_it() {
+        for (why, calls) in [("This model does not support the effort parameter.", 2), ("messages: too long", 1)] {
+            let (url, seen) = mock(400, json!({"error": {"message": why}})).await;
+            let driver = ApiDriver::new(Some("sk-ant-test-key".into()), Some(url.clone()));
+            let (tx, _rx) = mpsc::channel(8);
+            let caller = Caller { kwant_id: "k".into(), kwant_name: "K".into(), turn_id: "t".into() };
+            let mut request = request(&url, "sk-ant-test-key");
+            request.effort = Some(("output_config", json!({"effort": "high"})));
+            let sent = driver.chat_loop(&request, vec![json!({"role": "user", "content": "a"})], None, &caller, &tx).await;
+            assert!(sent.is_err());
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), calls, "{why}");
+            assert_eq!(seen[0].1["output_config"]["effort"], "high");
+            assert!(seen.get(1).is_none_or(|(_, body)| body.get("output_config").is_none()));
         }
     }
 

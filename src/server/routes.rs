@@ -1991,7 +1991,8 @@ pub fn handoff_title(text: &str, name: &str) -> Option<String> {
     }
     let rest = &line[lower.find(&mention)? + mention.len()..];
     // A '`' right after the name closes the inline code it was mentioned in ("`@QA` please …")
-    let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ':' | '-' | '–' | '—' | '*' | '_' | '.' | '`'));
+    let punctuation = |c: char| c.is_whitespace() || matches!(c, ',' | ':' | '-' | '–' | '—' | '*' | '_' | '.' | '`');
+    let rest = crate::router::runs_on::without_brackets(rest.trim_start_matches(punctuation)).trim_start_matches(punctuation);
     let end = rest
         .char_indices()
         .find(|&(i, c)| matches!(c, '.' | '!' | '?') && rest[i + c.len_utf8()..].starts_with(char::is_whitespace))
@@ -2242,7 +2243,7 @@ pub(super) struct TurnOpts {
     pub(super) tier: Option<crate::drivers::engines::Tier>,
     /// The part of the work this turn does for a teammate or a mission that planned it, without
     /// kwant's own words around it: it decides the effort instead of the whole prompt
-    /// (see [`crate::router::fallback::brief_effort`]).
+    /// (see [`crate::router::runs_on`]).
     pub(super) brief: Option<String>,
     /// A Skill Foundry replay (a dry run, see [`super::mcp_runtime::RehearseApprover`]): runs only
     /// on Claude with kwant's permission hook, opens no page, and logs refused calls here.
@@ -3201,9 +3202,11 @@ async fn run_kwant_turn_inner(
             },
         };
         let mut route = route;
-        if let (None, Some(brief)) = (&opts.routed, &opts.brief) {
-            route.effort_level = crate::router::fallback::brief_effort(brief).into();
-            route.reasoning = format!("{} · effort {}: a part of work that is already planned", route.reasoning, route.effort_level);
+        // A part of work that is already planned: its model and its effort are two choices
+        let part = opts.brief.as_deref().filter(|_| opts.routed.is_none()).map(|b| crate::router::runs_on::RunsOn::of_part(b, &target_kwant.name));
+        if let Some(part) = part {
+            route.effort_level = part.tier.as_effort().into();
+            route.reasoning = format!("{} · {} tier: a part of work that is already planned", route.reasoning, part.tier.as_str());
         } else if opts.routed.is_none() {
             if let Some(capped) = crate::router::fallback::cap_effort_for_attachment(&prompt, &route.effort_level) {
                 route.reasoning = format!("{} · effort capped at {capped}: a short message with an attachment", route.reasoning);
@@ -3229,7 +3232,7 @@ async fn run_kwant_turn_inner(
         let newest = if opts.fresh_eyes { Vec::new() } else { db.list_messages(&tag.context_id, 1).await.unwrap_or_default() };
         let answered = super::delivery_plan::answered_message(newest.last(), &prompt);
         let job_plan = super::delivery_plan::plan_for_answer(&scope.job_id, answered.map(|m| m.id.as_str()));
-        if opts.routed.is_none() && opts.tier.is_none() {
+        if opts.routed.is_none() && opts.tier.is_none() && part.is_none() {
             let plan = crate::router::delivery::plan_for_turn(crate::router::delivery::TurnPlanInput {
                 no_tools: opts.no_tools,
                 read_only,
@@ -3245,9 +3248,9 @@ async fn run_kwant_turn_inner(
             }
             let leads = answered.is_some() && is_team_channel_lead(scope, target_kwant).await;
             let message = answered.map_or("", |m| m.text.as_str());
-            if crate::router::analyzer::plans_for_others(plan.as_ref(), &target_kwant.id, leads, message, &route.effort_level) {
-                route.reasoning = format!("{} · effort raised to high: it plans the work its teammates do", route.reasoning);
-                route.effort_level = "high".into();
+            if let Some(raised) = crate::router::analyzer::planning_effort(plan.as_ref(), &target_kwant.id, leads, message, &route.effort_level) {
+                route.reasoning = format!("{} · effort raised to {raised}: it plans the work its teammates do", route.reasoning);
+                route.effort_level = raised.into();
             }
         }
         let route = crate::router::apply_preferred_model(route, pin);
@@ -3263,7 +3266,8 @@ async fn run_kwant_turn_inner(
             event_broadcast.send(RuntimeEvent::TurnComplete { tokens: 0, duration_ms: 0, kwant_id: Some(target_kwant.id.clone()), profile_id: None });
             return Err(text);
         }
-        let effort_level = route.effort_level.clone();
+        // Of a part, the effort that picks its tier; each attempt sets the part's own effort on its model
+        let mut effort_level = route.effort_level.clone();
         let tier = route.tier.unwrap_or(crate::drivers::engines::Tier::Balanced);
         let pinned_model = route.model.clone();
         let pinned_family = crate::router::parse_pin(pin).family.is_some();
@@ -3833,6 +3837,10 @@ async fn run_kwant_turn_inner(
                 });
             let mut input = turn_input.clone();
             input.model = if unlisted_api { None } else { choice.as_ref().and_then(|c| c.run_id()).map(str::to_string) };
+            if let Some(part) = part {
+                effort_level = part.effort_on(choice.as_ref().filter(|_| !unlisted_api).and_then(|c| c.tier)).into();
+                input.effort_level = Some(effort_level.clone());
+            }
             if cross {
                 input.model_override = Some(target_model.clone());
             }

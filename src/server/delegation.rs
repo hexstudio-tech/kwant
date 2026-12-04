@@ -428,6 +428,7 @@ pub(super) async fn create(state: &AppState, req: StartRequest) -> Result<Create
     }
     let minutes = follow_up_minutes(state).await;
     let title = req.title.as_deref().map(str::trim).filter(|t| !t.is_empty()).unwrap_or(task);
+    let title = crate::router::runs_on::without_brackets(title).trim_start_matches([':', ' ']);
     let (thread, d) = state
         .db
         .create_delegation(&NewDelegation {

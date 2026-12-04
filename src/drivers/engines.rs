@@ -109,8 +109,17 @@ impl Tier {
     pub fn from_effort(effort: &str) -> Self {
         match effort {
             "low" => Tier::Fast,
-            "high" => Tier::Deep,
+            "high" | "xhigh" => Tier::Deep,
             _ => Tier::Balanced,
+        }
+    }
+
+    /// The effort that picks this tier, [`Tier::from_effort`] the other way round.
+    pub fn as_effort(self) -> &'static str {
+        match self {
+            Tier::Fast => "low",
+            Tier::Balanced => "medium",
+            Tier::Deep => "high",
         }
     }
 
@@ -121,6 +130,36 @@ impl Tier {
             Tier::Deep => "deep",
         }
     }
+}
+
+/// `effort` as `model` takes it: "low", "medium", "high", or "xhigh" where its maker documents it
+/// (Claude from Opus 4.7, Sonnet 5 and Haiku 5.5, GPT from 5.2, Grok from 4.6). Elsewhere that is "high".
+pub fn effort_for_model(effort: &str, model: Option<&str>) -> &'static str {
+    let takes_xhigh = || {
+        let id = model.unwrap_or_default().to_lowercase();
+        // Claude Code's aliases are always the latest
+        ["opus", "sonnet", "haiku", "fable"].contains(&id.as_str())
+            || version(&id, "gpt-").is_some_and(|v| v >= (5, 2))
+            || version(&id, "grok-").is_some_and(|v| ((4, 6)..(4, 20)).contains(&v))
+            || version(&id, "claude-opus-").is_some_and(|v| v >= (4, 7))
+            || ["claude-sonnet-", "claude-fable-"].iter().any(|f| version(&id, f).is_some_and(|v| v >= (5, 0)))
+            || version(&id, "claude-haiku-").is_some_and(|v| v >= (5, 5))
+    };
+    match effort {
+        "low" => "low",
+        "xhigh" if takes_xhigh() => "xhigh",
+        "high" | "xhigh" => "high",
+        _ => "medium",
+    }
+}
+
+/// The version right after `family` in a model id: "gpt-6.1-sol" is (6, 1), "claude-opus-4-7" (4, 7),
+/// "claude-sonnet-5" (5, 0). A date ("claude-opus-4-20250514") is no minor version.
+pub fn version(id: &str, family: &str) -> Option<(u32, u32)> {
+    let mut parts = id.strip_prefix(family)?.split(['.', '-']);
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().filter(|p| p.len() <= 2).and_then(|p| p.parse().ok()).unwrap_or(0);
+    Some((major, minor))
 }
 
 /// A model's tier from the words in its id: "claude-haiku-4-5" and "o4-mini" are fast,
@@ -688,20 +727,18 @@ pub const MISTRAL_TIER_MODELS: [(Tier, &str, &str); 3] = [
     (Tier::Deep, "mistral-large-latest", "Mistral Large (latest)"),
 ];
 
-/// A Mistral model's tier: kwant's usual words first, else Mistral's sizes (small, tiny and
-/// ministral are fast, medium balanced, large deep).
-fn mistral_tier(id: &str) -> Option<Tier> {
-    if let Some(t) = MISTRAL_TIER_MODELS.iter().find(|(_, m, _)| *m == id).map(|(t, _, _)| *t) {
-        return Some(t);
-    }
+/// A model's tier from its maker's sizes, else from kwant's usual words ([`tier_from_name`]): Mistral's
+/// small, medium and large, Qwen's plus and max, GLM's air, DeepSeek's reasoner, Nemotron's ultra.
+/// For Mistral and Custom API accounts, whose servers list models of any maker.
+pub fn tier_from_size(id: &str) -> Option<Tier> {
     let lower = id.to_lowercase();
     let words: Vec<&str> = lower.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
     let has = |names: &[&str]| words.iter().any(|w| names.contains(w));
-    if has(&["small", "tiny", "ministral"]) {
+    if has(&["small", "tiny", "ministral", "air"]) {
         Some(Tier::Fast)
-    } else if has(&["medium"]) {
+    } else if has(&["medium", "plus"]) {
         Some(Tier::Balanced)
-    } else if has(&["large"]) {
+    } else if has(&["large", "max", "ultra", "reasoner"]) {
         Some(Tier::Deep)
     } else {
         tier_from_name(id)
@@ -751,7 +788,7 @@ pub fn parse_mistral_models(body: &Value) -> Vec<EngineModel> {
         .enumerate()
         .map(|(i, (id, label))| {
             let default = if has_default { id == default_id } else { i == 0 };
-            let tier = mistral_tier(&id);
+            let tier = tier_from_size(&id);
             EngineModel::new(id, label, default, tier)
         })
         .collect()
@@ -1553,7 +1590,35 @@ mod tests {
     }
 
     #[test]
+    fn sizes_of_other_makers_have_a_tier() {
+        for (id, want) in [
+            ("qwen/qwen3-max", Some(Tier::Deep)),
+            ("qwen-plus", Some(Tier::Balanced)),
+            ("z-ai/glm-4.5-air", Some(Tier::Fast)),
+            ("deepseek/deepseek-v4-flash", Some(Tier::Fast)),
+            ("deepseek/deepseek-v4-pro", Some(Tier::Deep)),
+            ("deepseek-reasoner", Some(Tier::Deep)),
+            ("mistralai/mistral-small-2603", Some(Tier::Fast)),
+            ("moonshotai/kimi-k2", None),
+        ] {
+            assert_eq!(tier_from_size(id), want, "{id}");
+        }
+    }
+
+    #[test]
+    fn xhigh_only_where_the_model_takes_it() {
+        for id in ["opus", "haiku", "claude-opus-4-7", "claude-sonnet-5", "claude-haiku-5-5", "gpt-5.2", "gpt-6-astra", "grok-4.6"] {
+            assert_eq!(effort_for_model("xhigh", Some(id)), "xhigh", "{id}");
+        }
+        for id in ["claude-opus-4-6", "claude-opus-4-20250514", "claude-haiku-4-5", "gpt-5.1-codex", "grok-4.5", "grok-4.20", "o4-mini", "default"] {
+            assert_eq!(effort_for_model("xhigh", Some(id)), "high", "{id}");
+        }
+        assert_eq!((effort_for_model("xhigh", None), effort_for_model("", None)), ("high", "medium"));
+    }
+
+    #[test]
     fn effort_maps_to_tier() {
+        assert_eq!(Tier::from_effort("xhigh"), Tier::Deep);
         assert_eq!(Tier::from_effort("low"), Tier::Fast);
         assert_eq!(Tier::from_effort("medium"), Tier::Balanced);
         assert_eq!(Tier::from_effort("high"), Tier::Deep);

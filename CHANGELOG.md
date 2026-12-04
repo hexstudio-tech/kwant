@@ -14,7 +14,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Your own Ollama models per effort.** Name one in `OLLAMA_MODEL_FAST` or `OLLAMA_MODEL_DEEP` and light or hard work runs on it
 
 ### Changed
-- **A larger model plans, a smaller one does the work.** A team’s lead runs on the deepest model when it plans work for its teammates, and a teammate doing a part that is already planned runs on the balanced one unless that part is hard itself. Before, a hand-off was rated by its whole prompt and usually ran on the deepest. A model you pinned on a bot still wins
+- **A larger model plans, a smaller one does the work.** A team's lead runs on the deepest model at high effort when it plans work for its teammates (xhigh when the work is hard), and says what each part needs: "@Ann (fast, high): …" runs on the small model with more effort, "(deep, low)" on the deepest with little. Without it a planned part runs on the balanced model. Before, a hand-off was rated by its whole prompt and usually ran on the deepest. A model you pinned on a bot still wins
+- Accounts with a Claude, OpenAI, xAI or OpenRouter key now get the effort kwant picked. Before, only the length of the reply changed, and a reply at low effort was cut at 512 tokens
 - Hard work, greetings and go-aheads are now recognized in Italian and German too, and a message of 30 words no longer counts as hard work for its length alone
 - **About a quarter fewer tokens in a bot's first message** on API accounts and your own model servers: tools a message doesn't need are listed by name, and the browser's instructions no longer repeat its tools'
 - The date and the notes for one message now go at the end of the request, so engines reuse what they already read. On a local model, a message sent a minute later made it read everything again
