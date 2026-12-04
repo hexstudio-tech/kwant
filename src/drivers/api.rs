@@ -1,3 +1,4 @@
+use super::progress::{Progress, Verdict};
 use super::{events::RuntimeEvent, Driver, DriverError, TurnInput, TurnOutput};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -18,6 +19,15 @@ pub fn hit_call_cap(text: &str) -> bool {
         .next()
         .is_some_and(|last| last.starts_with(CALL_CAP_NOTE) && last.ends_with("model calls for MCP tools this turn.)"))
 }
+
+/// Told to a model whose last steps brought nothing new (see [`super::progress`]).
+const IN_CIRCLES: &str = "[kwant] Your last steps brought nothing new: the same results came back. Try a different way, \
+    or do the work with what you have. If something is missing, say what.";
+/// And when it went on.
+const LAST_WORD: &str = "[kwant] Your steps still bring nothing new, so there are no more tools in this turn. Reply now: \
+    what you did, what you found and what is missing. Don't say something is done when it isn't.";
+/// How the reply to that ends, for the person and the bot that handed the work out.
+const CIRCLES_NOTE: &str = "(Stopped: this bot's last steps brought nothing new, so the work may not be finished.)";
 
 fn is_ollama(model: &str) -> bool {
     model == "local_ollama" || model.starts_with("ollama/")
@@ -1547,6 +1557,11 @@ impl ApiDriver {
         let mut tokens = 0usize;
         let mut asked = Asked { effort: request.effort.clone(), max_tokens: request.max_tokens, own: request.own_max_tokens };
         let mut told_to_write = false;
+        let mut progress = Progress::default();
+        // Set once the turn went round in circles: the model's last reply, without tools
+        let mut last_word = false;
+        // Mistral takes no user message right after a tool's result
+        let strict_roles = wire_ids.is_some();
         if request.stream && tools.is_empty() {
             let mut body = if is_anthropic(request.url) {
                 anthropic_body(request.model, &messages, request.max_tokens)
@@ -1601,6 +1616,16 @@ impl ApiDriver {
                 }
                 body
             };
+            if last_word && !tools.is_empty() {
+                if is_anthropic(request.url) {
+                    body["tool_choice"] = json!({"type": "none"});
+                } else if strict_roles {
+                    body["tool_choice"] = json!("none");
+                } else if let Some(body) = body.as_object_mut() {
+                    // Not "none": with the tools still listed a model on llama-server wrote its call as text
+                    body.remove("tools");
+                }
+            }
             if let Some((field, value)) = &asked.effort {
                 body[*field] = value.clone();
             }
@@ -1647,6 +1672,11 @@ impl ApiDriver {
             }
             let content = reply_text(&reply);
             let calls = reply_tool_calls(&reply);
+            if last_word {
+                let text = content.unwrap_or_default();
+                let text = text.split("<tool_call>").next().unwrap_or_default().trim();
+                return Ok((format!("{text}\n\n{CIRCLES_NOTE}").trim().to_string(), tokens, false));
+            }
 
             let (Some(calls), Some(session)) = (calls, session) else {
                 return Ok((
@@ -1680,6 +1710,7 @@ impl ApiDriver {
             let calls = assistant["tool_calls"].as_array().cloned().unwrap_or_default();
             messages.push(assistant);
             results.start_round();
+            let step = Instant::now();
 
             for call in &calls {
                 let id = call["id"].as_str().unwrap_or_default();
@@ -1687,6 +1718,7 @@ impl ApiDriver {
                 let mut raw_args = call["function"]["arguments"].as_str().unwrap_or("{}").to_string();
                 if name == FIND_TOOLS {
                     let found = find_tools(&menu.deferred, &raw_args);
+                    progress.call(name, &raw_args, true, &found);
                     results.push(&mut messages, id, name, found, true);
                     continue;
                 }
@@ -1694,6 +1726,7 @@ impl ApiDriver {
                     // The model may name a result by the id it was sent (see `WireIds`)
                     let raw_args = wire_ids.as_ref().map_or(raw_args.clone(), |w| w.read_args(&raw_args));
                     let full = results.read(&raw_args);
+                    progress.call(name, &raw_args, true, &full);
                     results.push(&mut messages, id, name, full, true);
                     continue;
                 }
@@ -1713,7 +1746,24 @@ impl ApiDriver {
                 let _ = event_tx
                     .send(RuntimeEvent::ToolCallCompleted { id: id.to_string(), result: live_result(&outcome, name) })
                     .await;
+                let reads = session.read_only(name) == Some(true) || crate::server::restart_resume::read_only(name);
+                progress.call(name, raw_args, reads, &outcome.text);
                 results.push(&mut messages, id, name, outcome.model_text(), outcome.status == "ok");
+            }
+            let told = match progress.step(step.elapsed()) {
+                Verdict::Working => continue,
+                Verdict::Warn => IN_CIRCLES,
+                Verdict::Stop => {
+                    last_word = true;
+                    LAST_WORD
+                }
+            };
+            tracing::info!(kwant = %caller.kwant_id, stopped = last_word, "the turn's last steps brought nothing new");
+            let _ = event_tx.send(RuntimeEvent::ThinkingDelta(told.to_string())).await;
+            if last_word && !strict_roles {
+                messages.push(json!({"role": "user", "content": told}));
+            } else if let Some(last) = messages.last_mut() {
+                last["content"] = json!(format!("{}\n\n{told}", last["content"].as_str().unwrap_or_default()));
             }
         }
         Err(ApiError {
