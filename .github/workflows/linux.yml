@@ -50,7 +50,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev \
-            libayatana-appindicator3-dev librsvg2-dev patchelf xvfb xauth zsync
+            libayatana-appindicator3-dev librsvg2-dev patchelf xvfb xauth zsync \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-pulseaudio  # sound in the AppImage (bundleMediaFramework)
       - uses: actions/setup-node@v7
         with:
           node-version: 20
@@ -301,6 +302,11 @@ jobs:
           out="$RUNNER_TEMP/linux"
           mkdir -p "$out"
           cp "$DEB" "$DEB.sig" "$APPIMAGE" "$APPIMAGE.sig" "$out/"
+          # The AppImage with install.sh, which puts it in the app menu (and so its icon in Alt-Tab)
+          mkdir -p "$RUNNER_TEMP/app/kwant"
+          cp "$APPIMAGE" "$RUNNER_TEMP/app/kwant/kwant_x86_64.AppImage"
+          cp apps/mac/linux/install.sh "$RUNNER_TEMP/app/kwant/"
+          tar -C "$RUNNER_TEMP/app" -czf "$out/kwant_linux_app_x86_64.tar.gz" kwant
           # The .zsync AppImageUpdate fetches, made over these exact bytes under the name the release
           # gives them (any .zsync the bundler wrote has the old name and is ignored)
           zs="$RUNNER_TEMP/zsync"
@@ -314,7 +320,7 @@ jobs:
           grep -qx 'Filename: kwant_x86_64.AppImage' "$out/kwant_x86_64.AppImage.zsync"
           grep -qx 'URL: kwant_x86_64.AppImage' "$out/kwant_x86_64.AppImage.zsync"
           cd "$out"
-          for f in *.deb *.AppImage; do sha256sum "$f" > "$f.sha256"; done
+          for f in *.deb *.AppImage *.tar.gz; do sha256sum "$f" > "$f.sha256"; done
           ls -l
       - uses: actions/upload-artifact@v7
         with:

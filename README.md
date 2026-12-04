@@ -120,7 +120,8 @@ The app is signed ad hoc, not notarized by Apple, so macOS stops it the first ti
 The Linux app is for x86_64. Like the Mac app, it runs its own kwant, uses the same `~/.kwnt` data folder and puts an icon in the tray.
 
 - **Ubuntu 22.04 or newer, Debian 12 or newer:** download [`kwant_amd64.deb`](https://github.com/alexsergivan/kwant/releases/latest/download/kwant_amd64.deb), then run `sudo apt install ./kwant_amd64.deb`.
-- **Other distributions:** download [`kwant_x86_64.AppImage`](https://github.com/alexsergivan/kwant/releases/latest/download/kwant_x86_64.AppImage), then `chmod +x kwant_x86_64.AppImage` and run it. It needs a normal GTK desktop and FUSE.
+- **Other distributions (Fedora, Arch, openSUSE):** download [`kwant_linux_app_x86_64.tar.gz`](https://github.com/alexsergivan/kwant/releases/latest/download/kwant_linux_app_x86_64.tar.gz), then `tar -xzf kwant_linux_app_x86_64.tar.gz && ./kwant/install.sh`. It checks what the app needs and adds kwant to your app menu, for your user only, with no sudo. (`kwant_universal.app.tar.gz` in the release is the Mac app.)
+- **Without installing:** download [`kwant_x86_64.AppImage`](https://github.com/alexsergivan/kwant/releases/latest/download/kwant_x86_64.AppImage), then `chmod +x kwant_x86_64.AppImage` and run it. It needs a normal GTK desktop and FUSE.
 
 Updates arrive in the app, which checks each one's signature before it installs it; with the `.deb`, your system asks for your password. `sudo apt remove kwant` removes the `.deb`, and your data in `~/.kwnt` stays. It's a beta: tested in containers on Ubuntu 22.04, Ubuntu 24.04 and Debian 12, not yet on real desktops, so the tray icon, Wayland and HiDPI may vary. There's no ARM Linux app yet.
 
