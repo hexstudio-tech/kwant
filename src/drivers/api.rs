@@ -200,9 +200,18 @@ impl Asked {
     }
 }
 
-/// How long to wait for a reply of up to `max_tokens`: a local model writes 10 or so a second.
-fn reply_timeout(max_tokens: i64) -> Duration {
-    Duration::from_secs((max_tokens.max(0) as u64 / 10).max(300))
+/// A request that failed isn't sent again once the turn has waited this long for it.
+const RETRY_FOR: Duration = Duration::from_secs(900);
+
+/// How long to wait for a reply of up to `max_tokens`. A server of one's own writes 10 or so a second and
+/// often takes one request at a time, so there the wait for the others counts too: it gets all of
+/// [`RETRY_FOR`] at once, as starting over would put it at the end of the line again.
+fn reply_timeout(url: &str, max_tokens: i64) -> Duration {
+    let tokens = max_tokens.max(0) as u64;
+    match provider_name(url).as_str() {
+        "Anthropic" | "OpenAI" | "xAI" | "OpenRouter" | "Mistral" => Duration::from_secs((tokens / 20).max(300)),
+        _ => Duration::from_secs(tokens / 10).max(RETRY_FOR),
+    }
 }
 
 /// What a turn ends with when the model thought until its room was gone, twice.
@@ -1392,7 +1401,7 @@ impl ApiDriver {
     /// One model call's request to `url`, built but not sent: the key, and OpenRouter's app
     /// attribution when `url` goes there (see [`with_attribution`]).
     fn chat_request(&self, url: &str, api_key: Option<&str>, body: &Value) -> reqwest::RequestBuilder {
-        let mut req = self.client.post(url).json(body).timeout(reply_timeout(body["max_tokens"].as_i64().unwrap_or(0)));
+        let mut req = self.client.post(url).json(body).timeout(reply_timeout(url, body["max_tokens"].as_i64().unwrap_or(0)));
         if let Some(key) = api_key {
             req = if is_anthropic(url) {
                 req.header("x-api-key", key)
@@ -1461,12 +1470,11 @@ impl ApiDriver {
         Fut: std::future::Future<Output = Result<T, ApiError>>,
     {
         let mut attempt = 0;
+        let start = Instant::now();
         loop {
-            let start = Instant::now();
             match call().await {
                 Ok(v) => return Ok(v),
-                // A long wait (see [`reply_timeout`]) isn't waited through again
-                Err(e) if start.elapsed() > Duration::from_secs(330) => return Err(e),
+                Err(e) if start.elapsed() >= RETRY_FOR => return Err(e),
                 Err(e) => {
                     let class = crate::profiles::classify(e.status, &e.message, chrono::Utc::now())
                         .map(|c| c.0);
@@ -2303,8 +2311,10 @@ mod tests {
         ] {
             assert_eq!(reply_room(url, effort, own), want, "{url} {effort} {own}");
         }
-        // Ten tokens a second fit in the wait
-        assert_eq!((reply_timeout(1_000).as_secs(), reply_timeout(10_000).as_secs()), (300, 1_000));
+        // Ten tokens a second fit in the wait, and behind others' requests it is as long as three tries were
+        for (url, tokens, want) in [(local, 4096, 900), (local, 10_000, 1_000), (claude, 4096, 300), (claude, 16_000, 800)] {
+            assert_eq!(reply_timeout(url, tokens).as_secs(), want, "{url} {tokens}");
+        }
     }
 
     #[tokio::test]
