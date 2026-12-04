@@ -812,8 +812,18 @@ pub fn api_refusal(status: u16, body: &str) -> Probe {
     }
 }
 
+/// The model named in `OLLAMA_MODEL_FAST` or `OLLAMA_MODEL_DEEP`, for low and high effort turns.
+/// Unset by default: swapping local models costs seconds of loading, so only the person asks for it.
+fn ollama_tiers() -> Vec<(Tier, String)> {
+    [(Tier::Fast, "OLLAMA_MODEL_FAST"), (Tier::Deep, "OLLAMA_MODEL_DEEP")]
+        .into_iter()
+        .filter_map(|(t, var)| Some((t, std::env::var(var).ok()?.trim().to_string())))
+        .collect()
+}
+
 /// Model names in Ollama's `/api/tags` reply; `OLLAMA_MODEL` (or else the first) is the default.
-pub fn parse_ollama_models(body: &Value, preferred: Option<&str>) -> Vec<EngineModel> {
+/// Only the models in `tiers` have a tier: effort never swaps the others.
+pub fn parse_ollama_models(body: &Value, preferred: Option<&str>, tiers: &[(Tier, String)]) -> Vec<EngineModel> {
     let names: Vec<String> = body["models"]
         .as_array()
         .into_iter()
@@ -824,8 +834,10 @@ pub fn parse_ollama_models(body: &Value, preferred: Option<&str>) -> Vec<EngineM
     names
         .iter()
         .enumerate()
-        // Local models have no tiers: Laya's effort never swaps them
-        .map(|(i, n)| EngineModel::new(n.clone(), n.clone(), preferred.map_or(i == 0, |p| p == n), None))
+        .map(|(i, n)| {
+            let tier = tiers.iter().find(|(_, m)| m == n).map(|(t, _)| *t);
+            EngineModel::new(n.clone(), n.clone(), preferred.map_or(i == 0, |p| p == n), tier)
+        })
         .collect()
 }
 
@@ -847,7 +859,7 @@ async fn probe_ollama(env: &ProbeEnv) -> Probe {
         Err(_) => None,
     };
     let preferred = std::env::var("OLLAMA_MODEL").ok();
-    let models = parse_ollama_models(&tags, preferred.as_deref().map(str::trim));
+    let models = parse_ollama_models(&tags, preferred.as_deref().map(str::trim), &ollama_tiers());
     let probe = if models.is_empty() {
         Probe::error("No models pulled: run `ollama pull llama3.2`")
     } else {
@@ -1405,9 +1417,9 @@ mod tests {
     #[test]
     fn ollama_default_is_the_configured_model() {
         let tags = serde_json::json!({"models":[{"name":"llama3.2"},{"name":"qwen3"}]});
-        let m = parse_ollama_models(&tags, Some("qwen3"));
+        let m = parse_ollama_models(&tags, Some("qwen3"), &[]);
         assert!(!m[0].default && m[1].default);
-        assert!(parse_ollama_models(&tags, Some("missing"))[0].default);
+        assert!(parse_ollama_models(&tags, Some("missing"), &[])[0].default);
     }
 
     #[test]
@@ -1533,7 +1545,11 @@ mod tests {
         assert_eq!(tiers(&parse_api_models(EngineId::OpenaiApi, &openai)), [("gpt-6-luna", Some(Tier::Fast)), ("o4-mini", Some(Tier::Fast)), ("gpt-5.5", None)]);
 
         let ollama = serde_json::json!({"models":[{"name":"llama3.2:latest"},{"name":"qwen3-mini:8b"}]});
-        assert!(parse_ollama_models(&ollama, None).iter().all(|m| m.tier.is_none()), "Ollama models have no tier");
+        assert!(parse_ollama_models(&ollama, None, &[]).iter().all(|m| m.tier.is_none()), "Ollama models have no tier");
+        // ...unless the person names one: only that effort swaps to it
+        let named = parse_ollama_models(&ollama, None, &[(Tier::Deep, "qwen3-mini:8b".into())]);
+        let runs = |t| choose_model(&named, None, t).map(|c| c.id).unwrap_or_default();
+        assert_eq!([runs(Tier::Fast), runs(Tier::Balanced), runs(Tier::Deep)], ["llama3.2:latest", "llama3.2:latest", "qwen3-mini:8b"]);
     }
 
     #[test]

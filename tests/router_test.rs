@@ -843,6 +843,68 @@ fn a_bot_named_art_doesnt_get_design_work_by_its_name() {
 }
 
 #[test]
+fn effort_reads_italian_and_german() {
+    use kwnt::router::fallback::{blend_effort, follow_up_effort, heuristic_effort};
+    for prompt in [
+        "Progetta l'architettura del nuovo servizio di pagamento",
+        "Trova la causa principale degli errori di ieri sul server",
+        "Entwirf die Architektur für den neuen Zahlungsdienst",
+        "Finde eine Sicherheitslücke im Login und erkläre sie",
+        // Not the Italian "non"
+        "Design a non-trivial architecture for the new payment service",
+    ] {
+        assert_eq!(heuristic_effort(prompt, "chat"), "high", "{prompt}");
+        assert_eq!(blend_effort(prompt, "medium"), "high", "{prompt}");
+    }
+    for prompt in [
+        "Non voglio una migrazione adesso, cambia solo il titolo della pagina",
+        "Nel complesso mi piace, cambia il colore del pulsante in blu",
+        "Das wird mit Sicherheit gut, ändere bitte noch den Titel der Seite",
+        "Bitte keine Optimierung, ändere nur den Titel der Seite auf Blau",
+    ] {
+        assert_eq!(heuristic_effort(prompt, "chat"), "medium", "{prompt}");
+    }
+    assert_eq!(blend_effort("Ciao, tutto bene oggi?", "medium"), "low");
+    assert_eq!(blend_effort("Hallo, wie geht es dir?", "medium"), "low");
+    assert_eq!(follow_up_effort("mandami lo screenshot", "low", None), Some("medium"));
+    assert_eq!(follow_up_effort("mach weiter", "low", None), Some("medium"));
+}
+
+#[test]
+fn a_paragraph_alone_is_not_deep_work() {
+    use kwnt::router::fallback::heuristic_effort;
+    let words = |n: usize| vec!["word"; n].join(" ");
+    assert_eq!(heuristic_effort(&words(40), "chat"), "medium");
+    assert_eq!(heuristic_effort(&words(130), "chat"), "high");
+}
+
+/// The lead plans on the deepest model, and the bots that do a part it planned on the balanced one.
+#[test]
+fn planning_is_deep_work_and_a_planned_part_is_not() {
+    use kwnt::router::{analyzer::plans_for_others, delivery::{keyword_plan, PlanSource}, fallback::brief_effort};
+    // The analyzer said who does what
+    let ask = "Build the pricing page with three plans, a monthly and yearly switch and a list of questions";
+    let mut plan = keyword_plan(ask, &[]);
+    plan.source = PlanSource::Analyzer;
+    assert!(!plans_for_others(Some(&plan), "lead", true, ask, "medium"), "no teammates: one bot does it all");
+    plan.who = vec![("lead".into(), "plan it".into()), ("dev".into(), "build it".into())];
+    assert!(plans_for_others(Some(&plan), "lead", false, ask, "medium"));
+    assert!(!plans_for_others(Some(&plan), "lead", false, ask, "low") && !plans_for_others(Some(&plan), "dev", false, ask, "medium"));
+    // It didn't run: the team's lead plans, for real work only
+    let leads = |message: &str| plans_for_others(Some(&keyword_plan(message, &[])), "lead", true, message, "medium");
+    assert!(leads(ask) && leads("Prepara la pagina dei prezzi con tre piani, il cambio mensile o annuale e le domande"));
+    assert!(!leads("send me the screenshot"), "a short follow-up");
+    assert!(!leads("What did the team finish yesterday, and which of the open tasks is still waiting for me?"));
+    assert!(!plans_for_others(None, "dev", false, ask, "medium"), "not the lead");
+
+    // Only the teammate's own line counts, not the person's request kwant quotes before it
+    let task = "The user asked in the team channel:\nRefactor the whole architecture\n\nLead mentioned you:\n\
+        I'll investigate the root cause.\n@Dev rename the button to Buy";
+    assert_eq!(brief_effort(&kwnt::server::routes::repeat_key(task, "Dev")), "medium");
+    assert_eq!(brief_effort("@dev do a security review of the login"), "high");
+}
+
+#[test]
 fn a_negation_reaches_to_the_end_of_its_clause() {
     use kwnt::router::fallback::{blend_effort, heuristic_effort};
     let prompt = "Don't worry about the refactor, just rename this variable";

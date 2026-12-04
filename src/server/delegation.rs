@@ -797,6 +797,7 @@ async fn run(state: AppState, job: super::turns::JobGuard, d: Delegation, lead: 
         opts.on_started = on_started.take();
         opts.retried = retried;
         opts.delegation_id = Some(d.id.clone());
+        opts.brief = Some(super::routes::repeat_key(&d.task, &specialist.name));
         opts.source = Some(super::bot_status::TurnSource::bot(&lead.name));
         opts.busy_slot = Some(slot.clone());
         // #1480: an engine result flagged as an error (a provider's 400) ends the hand-off failed,

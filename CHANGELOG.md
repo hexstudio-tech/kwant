@@ -11,8 +11,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 - **Dictation without an OpenAI key.** The mic can install Whisper, a small speech model, on kwant’s computer and shows the words while you speak. Install it from the mic or in Settings › This space › Apps & accounts › Dictation; recordings stay on that computer
 - **llama.cpp and vLLM in the server list.** Adding a server now fills in their addresses next to LM Studio's, and "Pick one to start" has "Use your own model server", so kwant can start with no cloud account
+- **Your own Ollama models per effort.** Name one in `OLLAMA_MODEL_FAST` or `OLLAMA_MODEL_DEEP` and light or hard work runs on it
+
+### Changed
+- **A larger model plans, a smaller one does the work.** A team’s lead runs on the deepest model when it plans work for its teammates, and a teammate doing a part that is already planned runs on the balanced one unless that part is hard itself. Before, a hand-off was rated by its whole prompt and usually ran on the deepest. A model you pinned on a bot still wins
+- Hard work, greetings and go-aheads are now recognized in Italian and German too, and a message of 30 words no longer counts as hard work for its length alone
+- **About a quarter fewer tokens in a bot's first message** on API accounts and your own model servers: tools a message doesn't need are listed by name, and the browser's instructions no longer repeat its tools'
+- The date and the notes for one message now go at the end of the request, so engines reuse what they already read. On a local model, a message sent a minute later made it read everything again
 
 ### Fixed
+- Bots on API accounts and local models are told how to reach a tool that is only listed by name. A local model asked for a daily reminder looked for that tool in the manual until it ran out of calls
 - A model server on port 8000 (vLLM's default) is no longer taken for kwant's Laya router, which left every message routed by keywords. kwant's own Laya then starts on a free port
 
 ## [Mac 0.10.8] - 2026-12-04

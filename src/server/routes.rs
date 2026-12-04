@@ -1488,7 +1488,8 @@ async fn run_handoffs(scope: &TurnScope, already_spoken: &[String], replies: &[(
         });
         done += 1;
         spoken.push(kwant.id.clone());
-        match run_kwant_turn(scope, &kwant, prompt, TurnOpts::default()).await {
+        let opts = TurnOpts { brief: Some(repeat_key(&from_text, &kwant.name)), ..Default::default() };
+        match run_kwant_turn(scope, &kwant, prompt, opts).await {
             Some(reply) => {
                 outcomes.insert(kwant.id.clone(), chain_outcome(scope, &context_id, &kwant, Some(&reply), since).await);
                 enqueue(&mut queue, &spoken, &kwant, &reply);
@@ -2239,6 +2240,10 @@ pub(super) struct TurnOpts {
     pub(super) audit: Option<Box<super::turns::AuditTurn>>,
     /// The model tier this turn runs on whatever Laya's effort says (see [`crate::router::with_tier`]).
     pub(super) tier: Option<crate::drivers::engines::Tier>,
+    /// The part of the work this turn does for a teammate or a mission that planned it, without
+    /// kwant's own words around it: it decides the effort instead of the whole prompt
+    /// (see [`crate::router::fallback::brief_effort`]).
+    pub(super) brief: Option<String>,
     /// A Skill Foundry replay (a dry run, see [`super::mcp_runtime::RehearseApprover`]): runs only
     /// on Claude with kwant's permission hook, opens no page, and logs refused calls here.
     pub(super) rehearse: Option<super::mcp_runtime::RehearseLog>,
@@ -2523,6 +2528,7 @@ struct Carried {
     routed: Option<(String, String)>,
     routing: Option<serde_json::Value>,
     tier: Option<crate::drivers::engines::Tier>,
+    brief: Option<String>,
     purpose: Option<String>,
     task: Option<super::missions::lessons::TaskHint>,
     /// A turn that ran beside its bot's running turn in the chat (a lead hearing its hand-offs)
@@ -2549,6 +2555,7 @@ impl Carried {
             routed: o.routed.clone(),
             routing: o.routing.clone(),
             tier: o.tier,
+            brief: o.brief.clone(),
             purpose: o.purpose.clone(),
             task: o.task.clone(),
             beside_running: o.beside_running,
@@ -2560,8 +2567,8 @@ impl Carried {
     }
 
     fn into_opts(self) -> TurnOpts {
-        let Carried { always_ask, every_call, strict_ask, started_by, delegation_id, routed, routing, tier, purpose, task, beside_running, delivery_seen: _, source, mention_push, error_result_fails } = self;
-        TurnOpts { always_ask, every_call, strict_ask, started_by, delegation_id, routed, routing, tier, purpose, task, beside_running, source, mention_push, error_result_fails, ..Default::default() }
+        let Carried { always_ask, every_call, strict_ask, started_by, delegation_id, routed, routing, tier, brief, purpose, task, beside_running, delivery_seen: _, source, mention_push, error_result_fails } = self;
+        TurnOpts { always_ask, every_call, strict_ask, started_by, delegation_id, routed, routing, tier, brief, purpose, task, beside_running, source, mention_push, error_result_fails, ..Default::default() }
     }
 
     /// The delivery check's continuation of the turn: checked against the first turn's `plan`
@@ -3175,6 +3182,8 @@ async fn run_kwant_turn_inner(
                     .cloned()
                     .collect();
                 let routable = if routable.is_empty() { &available_models } else { &routable };
+                // The whole prompt, never `opts.brief` alone: "keep it private" is in the person's
+                // request, and it must hold for the teammates too
                 router.route_prompt_with_models(&prompt, "chat", routable).await
             }
         };
@@ -3192,7 +3201,10 @@ async fn run_kwant_turn_inner(
             },
         };
         let mut route = route;
-        if opts.routed.is_none() {
+        if let (None, Some(brief)) = (&opts.routed, &opts.brief) {
+            route.effort_level = crate::router::fallback::brief_effort(brief).into();
+            route.reasoning = format!("{} · effort {}: a part of work that is already planned", route.reasoning, route.effort_level);
+        } else if opts.routed.is_none() {
             if let Some(capped) = crate::router::fallback::cap_effort_for_attachment(&prompt, &route.effort_level) {
                 route.reasoning = format!("{} · effort capped at {capped}: a short message with an attachment", route.reasoning);
                 route.effort_level = capped.into();
@@ -3227,9 +3239,15 @@ async fn run_kwant_turn_inner(
                 recent: &[],
                 git_repo: workspace_dir.as_deref().is_some_and(crate::router::delivery::in_git_repo),
             });
-            if let Some(floor) = plan.and_then(|p| crate::router::analyzer::effort_floor(&p, &route.effort_level)) {
+            if let Some(floor) = plan.as_ref().and_then(|p| crate::router::analyzer::effort_floor(p, &route.effort_level)) {
                 route.reasoning = format!("{} · effort raised to {floor}: the person expects to see an image, a link or a change", route.reasoning);
                 route.effort_level = floor.into();
+            }
+            let leads = answered.is_some() && is_team_channel_lead(scope, target_kwant).await;
+            let message = answered.map_or("", |m| m.text.as_str());
+            if crate::router::analyzer::plans_for_others(plan.as_ref(), &target_kwant.id, leads, message, &route.effort_level) {
+                route.reasoning = format!("{} · effort raised to high: it plans the work its teammates do", route.reasoning);
+                route.effort_level = "high".into();
             }
         }
         let route = crate::router::apply_preferred_model(route, pin);

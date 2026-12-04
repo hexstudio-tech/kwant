@@ -52,10 +52,28 @@ a space without an enabled account answers "No Custom API account is on in this 
 
 **Your own models.** Start the server, then pick llama.cpp (`http://localhost:8080/v1`), vLLM
 (`http://localhost:8000/v1`) or LM Studio in the form and change the address if yours is another computer
-or port. A bot sends about 11,500 tokens with its first message, so give llama-server a context to match
+or port. A bot sends about 8,500 tokens with its first message, so give llama-server a context to match
 (`-c 32768` or more). vLLM answers tool calls only when started with `--enable-auto-tool-choice` and the
 model's `--tool-call-parser`. Port 8000 is also where kwant runs its own router, Laya: when another
 program has it, kwant puts Laya on a free port.
+
+**Which model a turn runs on.** A bot's pinned model always wins. Else the effort of the message picks the
+tier: low is fast, medium is balanced, high is deep. In a team:
+
+- The bot that plans its teammates' work runs at high effort (`plans_for_others` in
+  `src/router/analyzer.rs`): the one the delivery planner picked to answer while others do parts, or,
+  without that planner's model, a team's lead with a request of more than 12 words that isn't a question.
+- A bot doing a part that is already planned (an @mention, a `delegate` task or a mission task) runs at
+  medium effort, or high when the part itself asks for depth ("find the root cause"). Only that part is
+  read, not the quoted request or kwant's rules around it (`brief_effort` in `src/router/fallback.rs`).
+  A high impact mission task is rated by its whole prompt.
+- The keywords for depth, refusals, greetings and go-aheads are in English, Italian and German. A long
+  message alone counts as deep from 120 words.
+
+Ollama's models have no tiers, as loading another one takes seconds. To use them anyway, name a model in
+`OLLAMA_MODEL_FAST` (low effort) or `OLLAMA_MODEL_DEEP` (high effort); the rest runs on `OLLAMA_MODEL`, else
+the first one pulled. A Custom API account with a model set runs every turn on it, so leave it empty to use
+tiers, or pin a model per bot (`custom:<model id>`).
 
 The accounts need database schema version 2; if that change failed at start (see the log),
 creating one answers `503`.
