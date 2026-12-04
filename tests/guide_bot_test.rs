@@ -254,6 +254,33 @@ async fn an_upgraded_space_gets_pip_quietly() {
     assert_eq!(pushes(&mut events), 0, "no push for the welcome");
 }
 
+/// The start-up sweep waits [`guide::FIRST_SWEEP_AFTER`], so making Pip (a CLI lookup per engine,
+/// a new bot, its welcome) never runs while kwant starts (cold-start-ratio-red); the app's
+/// `GET /api/guide` doesn't wait for it. Then the sweep makes Pip on its own.
+#[tokio::test]
+async fn the_start_up_sweep_waits_until_kwant_is_up() {
+    assert!(guide::FIRST_SWEEP_AFTER >= Duration::from_secs(5), "the first sweep is well after start");
+    let (app, state, _tmp) = setup().await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    guide::spawn_sweep(state.clone(), cancel.clone());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(guides(&state).await.is_empty(), "no Pip while kwant starts");
+    assert_eq!(ok(&app, "GET", "/api/guide", None).await["name"], "Pip", "the app's first look makes it at once");
+    assert_eq!(guides(&state).await.len(), 1);
+    cancel.cancel();
+
+    let (_app, state, _tmp) = setup().await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    guide::spawn_sweep_after(state.clone(), cancel.clone(), Duration::from_millis(200));
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while guides(&state).await.is_empty() {
+        assert!(std::time::Instant::now() < deadline, "the first sweep made no Pip");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(guides(&state).await.len(), 1);
+    cancel.cancel();
+}
+
 /// Sends `prompt` to `channel` and returns who it was routed to, on what basis and why, once the
 /// turn ended.
 async fn routed_to(app: &Router, state: &AppState, channel: &str, prompt: &str) -> (String, Option<String>, String) {
@@ -407,6 +434,18 @@ async fn guide_screen_reaches_only_pips_turn_and_a_bad_one_never_breaks_the_send
     let other = ok(&app, "POST", "/api/kwants", Some(specialist("Ledger", "Bookkeeper", "You keep my books."))).await;
     let other = other["id"].as_str().unwrap().to_string();
     let log = || std::fs::read_to_string(fake_cli().join("prompts.log")).unwrap_or_default();
+    // A turn's lines in the log, from its prompt on. The turn_ended `send_and_wait` waits for can
+    // land before that turn's own line is in the log (CI's 4-core runners), so wait for the line.
+    let turn_of = |asked: String| async move {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let turn = log().lines().skip_while(|l| !l.contains(&asked)).collect::<Vec<_>>().join("\n");
+            if !turn.is_empty() || std::time::Instant::now() > deadline {
+                return turn;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
     let line = "[The person is looking at: Settings › All spaces › Bots (settings/app/bots)]";
     let bots = json!({"id": "settings/app/bots", "path": ["Settings", "All spaces", "Bots"]});
     // The turn's own line, bracketed: Pip's instructions name the line too, unbracketed
@@ -417,7 +456,7 @@ async fn guide_screen_reaches_only_pips_turn_and_a_bad_one_never_breaks_the_send
     let asked = "Who answers here, gs-p2-one?";
     let to = send_and_wait(&app, &state, json!({"kwant_id": pip.id, "prompt": asked, "sender_id": "user", "guide_screen": bots})).await;
     assert_eq!(to, "Pip");
-    assert!(log().contains(&format!("{asked}\n\n{line}")), "Pip's turn is told the screen: {}", log());
+    assert!(turn_of(asked.to_string()).await.contains(&format!("{asked}\n\n{line}")), "Pip's turn is told the screen: {}", log());
     let (text, meta) = last_sent(&state, &pip.id).await;
     assert_eq!(text, asked, "never in the message text");
     assert_eq!(meta["guide_screen"], bots);
@@ -425,13 +464,13 @@ async fn guide_screen_reaches_only_pips_turn_and_a_bad_one_never_breaks_the_send
     // The next message without one: no screen, not even the earlier one from history
     let next = "And what does it do, gs-p2-two?";
     send_and_wait(&app, &state, json!({"kwant_id": pip.id, "prompt": next, "sender_id": "user"})).await;
-    let turn = log().lines().skip_while(|l| !l.contains(next)).collect::<Vec<_>>().join("\n");
+    let turn = turn_of(next.to_string()).await;
     assert!(!turn.is_empty() && !turn.contains(told), "{turn}");
 
     // Another bot: ignored
     let elsewhere = "How are my books, gs-p2-three?";
     send_and_wait(&app, &state, json!({"kwant_id": other, "prompt": elsewhere, "sender_id": "user", "guide_screen": bots})).await;
-    let turn = log().lines().skip_while(|l| !l.contains(elsewhere)).collect::<Vec<_>>().join("\n");
+    let turn = turn_of(elsewhere.to_string()).await;
     assert!(!turn.is_empty() && !turn.contains(told), "{turn}");
 
     // Bad ones and unknown fields: the message is sent and answered, without a screen
@@ -453,7 +492,7 @@ async fn guide_screen_reaches_only_pips_turn_and_a_bad_one_never_breaks_the_send
         let (text, meta) = last_sent(&state, &pip.id).await;
         assert_eq!(text, asked);
         assert!(meta.get("guide_screen").is_none(), "{bad} -> {meta}");
-        let turn = log().lines().skip_while(|l| !l.contains(&asked)).collect::<Vec<_>>().join("\n");
+        let turn = turn_of(asked.clone()).await;
         assert!(!turn.is_empty() && !turn.contains(told), "{bad}: {turn}");
     }
 }
