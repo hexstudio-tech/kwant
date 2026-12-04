@@ -58,6 +58,8 @@
 }
 
 @layer base {
+  /* WebKitGTK (the Linux app) draws a select's button itself: white, under our light text, unless told it's dark */
+  select { color-scheme: dark; }
   * {
     border-color: theme('colors.zinc.800');
   }
