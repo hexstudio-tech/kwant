@@ -1,8 +1,8 @@
-use super::progress::{Progress, Verdict};
 use super::{events::RuntimeEvent, Driver, DriverError, TurnInput, TurnOutput};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use reqwest::Client;
+use crate::mcp::repeat_guard::{Step, CIRCLES_NOTE, IN_CIRCLES, LAST_WORD};
 use crate::mcp::session::{Caller, McpToolSession};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -19,15 +19,6 @@ pub fn hit_call_cap(text: &str) -> bool {
         .next()
         .is_some_and(|last| last.starts_with(CALL_CAP_NOTE) && last.ends_with("model calls for MCP tools this turn.)"))
 }
-
-/// Told to a model whose last steps brought nothing new (see [`super::progress`]).
-const IN_CIRCLES: &str = "[kwant] Your last steps brought nothing new: the same results came back. Try a different way, \
-    or do the work with what you have. If something is missing, say what.";
-/// And when it went on.
-const LAST_WORD: &str = "[kwant] Your steps still bring nothing new, so there are no more tools in this turn. Reply now: \
-    what you did, what you found and what is missing. Don't say something is done when it isn't.";
-/// How the reply to that ends, for the person and the bot that handed the work out.
-const CIRCLES_NOTE: &str = "(Stopped: this bot's last steps brought nothing new, so the work may not be finished.)";
 
 fn is_ollama(model: &str) -> bool {
     model == "local_ollama" || model.starts_with("ollama/")
@@ -163,16 +154,29 @@ fn effort_field(url: &str, model: &str, effort: &str) -> Option<(&'static str, V
     }
 }
 
-/// Least room for a reply at high effort: what the model thinks counts too, and at 4,096 tokens a
-/// lead ran out while still thinking about who does what.
-const THINKING_ROOM: i64 = 10_000;
+/// Room for a reply at `effort`, or the bot's `own` max tokens when that is more: what the model thinks
+/// counts too, and at 4,096 tokens a lead ran out while still thinking about who does what. Sized per
+/// provider: OpenRouter lets a model think for 80% of it, and a server of one's own often has a small
+/// context. Low stays at 4,096 at most, not less: a small local model thinks at low effort too.
+fn reply_room(url: &str, effort: &str, own: i64) -> i64 {
+    let thinking = match provider_name(url).as_str() {
+        "Anthropic" | "OpenAI" | "xAI" => 16_000,
+        "OpenRouter" => 20_000,
+        _ => 10_000,
+    };
+    match effort {
+        "low" => own.min(4096),
+        "high" | "xhigh" => own.max(thinking),
+        _ => own,
+    }
+}
 
 /// A request's effort and room for the reply, until the provider refuses one: then it is sent again
 /// with less, for the rest of the turn.
 struct Asked {
     effort: Option<(&'static str, Value)>,
     max_tokens: i64,
-    /// The bot's own `max_tokens`, for a model or a context too small for [`THINKING_ROOM`].
+    /// The bot's own `max_tokens`, for a model or a context too small for [`reply_room`].
     own: i64,
 }
 
@@ -735,6 +739,12 @@ fn tool_menu(all: Vec<Value>, prompt: &str) -> ToolMenu {
         }, "required": ["name", "arguments"]},
     }}));
     menu
+}
+
+/// Tells the turn's repeat guard about a lookup the driver answered itself.
+fn looked_up(session: &McpToolSession, tool: &str, raw_args: &str, result: &str) {
+    let arguments = serde_json::from_str(raw_args).unwrap_or_default();
+    session.repeats().result(tool, &arguments, true, "ok", result);
 }
 
 /// `FIND_TOOLS`: the deferred tools matching any of the query's words, most matches first.
@@ -1557,7 +1567,6 @@ impl ApiDriver {
         let mut tokens = 0usize;
         let mut asked = Asked { effort: request.effort.clone(), max_tokens: request.max_tokens, own: request.own_max_tokens };
         let mut told_to_write = false;
-        let mut progress = Progress::default();
         // Set once the turn went round in circles: the model's last reply, without tools
         let mut last_word = false;
         // Mistral takes no user message right after a tool's result
@@ -1718,7 +1727,7 @@ impl ApiDriver {
                 let mut raw_args = call["function"]["arguments"].as_str().unwrap_or("{}").to_string();
                 if name == FIND_TOOLS {
                     let found = find_tools(&menu.deferred, &raw_args);
-                    progress.call(name, &raw_args, true, &found);
+                    looked_up(session, name, &raw_args, &found);
                     results.push(&mut messages, id, name, found, true);
                     continue;
                 }
@@ -1726,7 +1735,7 @@ impl ApiDriver {
                     // The model may name a result by the id it was sent (see `WireIds`)
                     let raw_args = wire_ids.as_ref().map_or(raw_args.clone(), |w| w.read_args(&raw_args));
                     let full = results.read(&raw_args);
-                    progress.call(name, &raw_args, true, &full);
+                    looked_up(session, name, &raw_args, &full);
                     results.push(&mut messages, id, name, full, true);
                     continue;
                 }
@@ -1746,14 +1755,12 @@ impl ApiDriver {
                 let _ = event_tx
                     .send(RuntimeEvent::ToolCallCompleted { id: id.to_string(), result: live_result(&outcome, name) })
                     .await;
-                let reads = session.read_only(name) == Some(true) || crate::server::restart_resume::read_only(name);
-                progress.call(name, raw_args, reads, &outcome.text);
                 results.push(&mut messages, id, name, outcome.model_text(), outcome.status == "ok");
             }
-            let told = match progress.step(step.elapsed()) {
-                Verdict::Working => continue,
-                Verdict::Warn => IN_CIRCLES,
-                Verdict::Stop => {
+            let told = match session.repeats().step(step.elapsed()) {
+                Step::Working => continue,
+                Step::InCircles => IN_CIRCLES,
+                Step::Stop => {
                     last_word = true;
                     LAST_WORD
                 }
@@ -1825,12 +1832,7 @@ impl Driver for ApiDriver {
                 Err(why) => return Err(DriverError::Execution(why)),
             };
             let effort_field = effort_field(&url, &model, effort);
-            // What the model thinks counts too, so a set effort needs room for it and the reply
-            let max_tokens = match (effort, &effort_field) {
-                ("high" | "xhigh", Some(_)) => input.kwant.max_tokens.max(16_000),
-                ("high" | "xhigh", None) => input.kwant.max_tokens.max(THINKING_ROOM),
-                _ => input.kwant.max_tokens,
-            };
+            let max_tokens = reply_room(&url, effort, input.kwant.max_tokens);
             let mut self_failed = false;
             let session = match input.mcp.as_ref() {
                 Some(ctx) => {
@@ -2283,13 +2285,26 @@ mod tests {
             let (tx, _rx) = mpsc::channel(8);
             let caller = Caller { kwant_id: "k".into(), kwant_name: "K".into(), turn_id: "t".into() };
             let mut request = request(&url, "sk-ant-test-key");
-            request.max_tokens = THINKING_ROOM;
+            request.max_tokens = 10_000;
             assert!(driver.chat_loop(&request, vec![json!({"role": "user", "content": "a"})], None, &caller, &tx).await.is_err());
             let sent: Vec<i64> = seen.lock().unwrap().iter().map(|(_, body)| body["max_tokens"].as_i64().unwrap()).collect();
-            assert_eq!(sent, [THINKING_ROOM, 100][..calls], "{why}");
+            assert_eq!(sent, [10_000, 100][..calls], "{why}");
+        }
+        let claude = "https://api.anthropic.com/v1/messages";
+        let local = "http://localhost:8080/v1/chat/completions";
+        for (url, effort, own, want) in [
+            (claude, "high", 4096, 16_000),
+            ("https://openrouter.ai/api/v1/chat/completions", "high", 4096, 20_000),
+            (local, "high", 4096, 10_000),
+            (local, "high", 30_000, 30_000),
+            (local, "medium", 4096, 4096),
+            (claude, "low", 30_000, 4096),
+            (claude, "low", 1000, 1000),
+        ] {
+            assert_eq!(reply_room(url, effort, own), want, "{url} {effort} {own}");
         }
         // Ten tokens a second fit in the wait
-        assert_eq!((reply_timeout(1_000).as_secs(), reply_timeout(THINKING_ROOM).as_secs()), (300, 1_000));
+        assert_eq!((reply_timeout(1_000).as_secs(), reply_timeout(10_000).as_secs()), (300, 1_000));
     }
 
     #[tokio::test]
