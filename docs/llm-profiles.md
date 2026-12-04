@@ -92,6 +92,11 @@ GPT, Gemini, DeepSeek, Qwen, GLM, Mistral and Nemotron sizes); one whose name sa
 
 If a provider refuses the effort, kwant sends the request again without it.
 
+What a model thinks counts in its reply's tokens, so at high or xhigh a bot on one of these accounts gets at
+least 10,000 (16,000 when the effort is sent), or its own "max tokens" when that is more, or when the model or
+its context is too small for it. kwant waits a second for every 10 tokens, at least 5 minutes. A reply that
+was all thinking is asked for once more; if nothing comes then, the turn fails and says so.
+
 The accounts need database schema version 2; if that change failed at start (see the log),
 creating one answers `503`.
 

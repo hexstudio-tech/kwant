@@ -153,18 +153,53 @@ fn effort_field(url: &str, model: &str, effort: &str) -> Option<(&'static str, V
     }
 }
 
-/// Whether the provider refused the request for its effort: it is sent again without (a model that
-/// doesn't take one, or not together with tools).
-fn refused_effort(e: &ApiError) -> bool {
-    let says = e.message.to_lowercase();
-    matches!(e.status, Some(400 | 422)) && ["effort", "reasoning", "output_config"].iter().any(|w| says.contains(w))
+/// Least room for a reply at high effort: what the model thinks counts too, and at 4,096 tokens a
+/// lead ran out while still thinking about who does what.
+const THINKING_ROOM: i64 = 10_000;
+
+/// A request's effort and room for the reply, until the provider refuses one: then it is sent again
+/// with less, for the rest of the turn.
+struct Asked {
+    effort: Option<(&'static str, Value)>,
+    max_tokens: i64,
+    /// The bot's own `max_tokens`, for a model or a context too small for [`THINKING_ROOM`].
+    own: i64,
 }
 
-fn without_effort(body: &mut Value, effort: &mut Option<(&'static str, Value)>, why: &ApiError) {
-    tracing::info!(error = %why, "the model refused the effort; sending without it");
-    if let (Some((field, _)), Some(body)) = (effort.take(), body.as_object_mut()) {
-        body.remove(field);
+impl Asked {
+    /// Whether `body` was refused for something it can go without, and now does.
+    fn give_way(&mut self, body: &mut Value, why: &ApiError) -> bool {
+        let says = why.message.to_lowercase();
+        let about = |words: &[&str]| matches!(why.status, Some(400 | 422)) && words.iter().any(|w| says.contains(w));
+        if self.effort.is_some() && about(&["effort", "reasoning", "output_config"]) {
+            if let (Some((field, _)), Some(body)) = (self.effort.take(), body.as_object_mut()) {
+                body.remove(field);
+            }
+        } else if self.max_tokens > self.own && about(&["max_tokens", "max_completion_tokens", "context length", "context size"]) {
+            self.max_tokens = self.own;
+            body["max_tokens"] = json!(self.own);
+        } else {
+            return false;
+        }
+        tracing::info!(error = %why, "the model refused the effort or the room; sending with less");
+        true
     }
+}
+
+/// How long to wait for a reply of up to `max_tokens`: a local model writes 10 or so a second.
+fn reply_timeout(max_tokens: i64) -> Duration {
+    Duration::from_secs((max_tokens.max(0) as u64 / 10).max(300))
+}
+
+/// What a turn ends with when the model thought until its room was gone, twice.
+const NO_ROOM_LEFT: &str =
+    "⚠️ The model used all its room for thinking and wrote no reply. Ask for a smaller piece, or raise this bot's max tokens.";
+
+/// Whether the reply was cut off before it said or called anything.
+fn only_thought(reply: &Value) -> bool {
+    (reply["choices"][0]["finish_reason"] == "length" || reply["stop_reason"] == "max_tokens")
+        && reply_text(reply).is_none_or(|t| t.trim().is_empty())
+        && reply_tool_calls(reply).is_none()
 }
 
 /// Who a model call to `url` goes to, in words a person knows: Anthropic, OpenAI, xAI, Mistral,
@@ -1175,6 +1210,8 @@ struct ChatRequest<'a> {
     model: &'a str,
     temperature: f64,
     max_tokens: i64,
+    /// The bot's own setting, when a provider refuses `max_tokens` (see [`Asked`]).
+    own_max_tokens: i64,
     /// The effort as this provider takes it (see [`effort_field`]).
     effort: Option<(&'static str, Value)>,
     /// Model calls allowed this turn; each round of MCP tool calls costs one.
@@ -1335,7 +1372,7 @@ impl ApiDriver {
     /// One model call's request to `url`, built but not sent: the key, and OpenRouter's app
     /// attribution when `url` goes there (see [`with_attribution`]).
     fn chat_request(&self, url: &str, api_key: Option<&str>, body: &Value) -> reqwest::RequestBuilder {
-        let mut req = self.client.post(url).json(body).timeout(Duration::from_secs(300));
+        let mut req = self.client.post(url).json(body).timeout(reply_timeout(body["max_tokens"].as_i64().unwrap_or(0)));
         if let Some(key) = api_key {
             req = if is_anthropic(url) {
                 req.header("x-api-key", key)
@@ -1405,8 +1442,11 @@ impl ApiDriver {
     {
         let mut attempt = 0;
         loop {
+            let start = Instant::now();
             match call().await {
                 Ok(v) => return Ok(v),
+                // A long wait (see [`reply_timeout`]) isn't waited through again
+                Err(e) if start.elapsed() > Duration::from_secs(330) => return Err(e),
                 Err(e) => {
                     let class = crate::profiles::classify(e.status, &e.message, chrono::Utc::now())
                         .map(|c| c.0);
@@ -1505,8 +1545,8 @@ impl ApiDriver {
         let mut wire_ids = WireIds::for_request(request.url, request.model);
         let max_calls = request.max_calls.max(1);
         let mut tokens = 0usize;
-        // Gone for the rest of the turn once the provider refuses it
-        let mut effort = request.effort.clone();
+        let mut asked = Asked { effort: request.effort.clone(), max_tokens: request.max_tokens, own: request.own_max_tokens };
+        let mut told_to_write = false;
         if request.stream && tools.is_empty() {
             let mut body = if is_anthropic(request.url) {
                 anthropic_body(request.model, &messages, request.max_tokens)
@@ -1519,16 +1559,14 @@ impl ApiDriver {
                 })
             };
             body["stream"] = json!(true);
-            if let Some((field, value)) = &effort {
+            if let Some((field, value)) = &asked.effort {
                 body[*field] = value.clone();
             }
-            let resp = match self.with_retry(|| self.send_chat(request, &body)).await {
-                Err(e) if effort.is_some() && refused_effort(&e) => {
-                    without_effort(&mut body, &mut effort, &e);
-                    self.with_retry(|| self.send_chat(request, &body)).await?
-                }
-                sent => sent?,
-            };
+            let mut sent = self.with_retry(|| self.send_chat(request, &body)).await;
+            while sent.as_ref().is_err_and(|e| asked.give_way(&mut body, e)) {
+                sent = self.with_retry(|| self.send_chat(request, &body)).await;
+            }
+            let resp = sent?;
             let (text, usage) = stream_reply(resp, is_anthropic(request.url), event_tx).await;
             if let Some(u) = usage {
                 u.log(request.model);
@@ -1542,7 +1580,7 @@ impl ApiDriver {
                 tracing::info!("API turn: trimmed {trimmed} older tool results ({saved} bytes) before model call {}", round + 1);
             }
             let mut body = if is_anthropic(request.url) {
-                let mut body = anthropic_body(request.model, &messages, request.max_tokens);
+                let mut body = anthropic_body(request.model, &messages, asked.max_tokens);
                 if !tools.is_empty() {
                     body["tools"] = json!(anthropic_tools(tools));
                 }
@@ -1553,7 +1591,7 @@ impl ApiDriver {
                     "messages": messages,
                     "stream": false,
                     "temperature": request.temperature,
-                    "max_tokens": request.max_tokens,
+                    "max_tokens": asked.max_tokens,
                 });
                 if !tools.is_empty() {
                     body["tools"] = json!(tools);
@@ -1563,12 +1601,11 @@ impl ApiDriver {
                 }
                 body
             };
-            if let Some((field, value)) = &effort {
+            if let Some((field, value)) = &asked.effort {
                 body[*field] = value.clone();
             }
             let mut sent = self.post_with_retry(request, &body).await;
-            if let Some(e) = sent.as_ref().err().filter(|e| effort.is_some() && refused_effort(e)) {
-                without_effort(&mut body, &mut effort, e);
+            while sent.as_ref().is_err_and(|e| asked.give_way(&mut body, e)) {
                 sent = self.post_with_retry(request, &body).await;
             }
             let reply = match sent {
@@ -1592,8 +1629,21 @@ impl ApiDriver {
             if let Some(fresh) = request.fresh_so_far() {
                 let _ = event_tx.send(RuntimeEvent::UsageSoFar { fresh }).await;
             }
-            if let Some(thinking) = reply_reasoning(&reply) {
-                let _ = event_tx.send(RuntimeEvent::ThinkingDelta(thinking)).await;
+            let thinking = reply_reasoning(&reply);
+            if let Some(thinking) = &thinking {
+                let _ = event_tx.send(RuntimeEvent::ThinkingDelta(thinking.clone())).await;
+            }
+            if only_thought(&reply) {
+                if told_to_write || round + 1 == max_calls {
+                    return Ok((NO_ROOM_LEFT.into(), tokens, false));
+                }
+                told_to_write = true;
+                let so_far: Vec<char> = thinking.unwrap_or_default().chars().collect();
+                let end: String = so_far[so_far.len().saturating_sub(4000)..].iter().collect();
+                messages.push(json!({"role": "assistant", "content": format!("(My thinking so far, not sent to anyone)\n{end}")}));
+                messages.push(json!({"role": "user", "content": "[kwant] You ran out of room while thinking, so nothing was sent. \
+                    Don't think it through again: write your reply now, or make your tool calls."}));
+                continue;
             }
             let content = reply_text(&reply);
             let calls = reply_tool_calls(&reply);
@@ -1728,7 +1778,7 @@ impl Driver for ApiDriver {
             // What the model thinks counts too, so a set effort needs room for it and the reply
             let max_tokens = match (effort, &effort_field) {
                 ("high" | "xhigh", Some(_)) => input.kwant.max_tokens.max(16_000),
-                ("high" | "xhigh", None) => input.kwant.max_tokens.max(4096),
+                ("high" | "xhigh", None) => input.kwant.max_tokens.max(THINKING_ROOM),
                 _ => input.kwant.max_tokens,
             };
             let mut self_failed = false;
@@ -1763,6 +1813,7 @@ impl Driver for ApiDriver {
                 model: &model,
                 temperature: input.kwant.temperature,
                 max_tokens,
+                own_max_tokens: input.kwant.max_tokens,
                 effort: effort_field,
                 max_calls: mcp.map(|c| c.max_tool_iterations).unwrap_or(1),
                 prompt: &input.prompt,
@@ -1843,7 +1894,7 @@ impl Driver for ApiDriver {
             // error, so a caller that must not take it for a reply (a hand-off) fails instead
             let (text, tokens, streamed, is_error) = match outcome {
                 Ok((text, tokens, streamed)) => {
-                    let failed = text.starts_with(FAILED_AFTER_TOOLS);
+                    let failed = text.starts_with(FAILED_AFTER_TOOLS) || text == NO_ROOM_LEFT;
                     (text, tokens, streamed, failed)
                 }
                 Err(e) => {
@@ -2119,6 +2170,7 @@ mod tests {
             model: "claude",
             temperature: 0.7,
             max_tokens: 100,
+            own_max_tokens: 100,
             effort: None,
             max_calls: 1,
             prompt: "",
@@ -2171,6 +2223,23 @@ mod tests {
             assert_eq!(seen[0].1["output_config"]["effort"], "high");
             assert!(seen.get(1).is_none_or(|(_, body)| body.get("output_config").is_none()));
         }
+    }
+
+    #[tokio::test]
+    async fn a_model_too_small_for_the_room_gets_the_bots_own() {
+        for (why, calls) in [("max_tokens is too large: 10000. This model's maximum context length is 16384 tokens.", 2), ("messages: bad role", 1)] {
+            let (url, seen) = mock(400, json!({"error": {"message": why}})).await;
+            let driver = ApiDriver::new(Some("sk-ant-test-key".into()), Some(url.clone()));
+            let (tx, _rx) = mpsc::channel(8);
+            let caller = Caller { kwant_id: "k".into(), kwant_name: "K".into(), turn_id: "t".into() };
+            let mut request = request(&url, "sk-ant-test-key");
+            request.max_tokens = THINKING_ROOM;
+            assert!(driver.chat_loop(&request, vec![json!({"role": "user", "content": "a"})], None, &caller, &tx).await.is_err());
+            let sent: Vec<i64> = seen.lock().unwrap().iter().map(|(_, body)| body["max_tokens"].as_i64().unwrap()).collect();
+            assert_eq!(sent, [THINKING_ROOM, 100][..calls], "{why}");
+        }
+        // Ten tokens a second fit in the wait
+        assert_eq!((reply_timeout(1_000).as_secs(), reply_timeout(THINKING_ROOM).as_secs()), (300, 1_000));
     }
 
     #[tokio::test]
