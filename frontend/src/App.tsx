@@ -18,6 +18,7 @@ import { useShellBand } from './shellBand';
 import { useSettingsCover } from './settingsFocus';
 import { WhatsNewHost } from './components/WhatsNewSheet';
 import { GetStarted, GetStartedBanner } from './components/GetStarted';
+import { noteOpened } from './searchJump';
 import { focusPhoneApp } from './components/PhoneAppTip';
 import { focusDevSettings } from './firstScreen';
 import { dismiss as dismissGetStarted, isDismissed as getStartedDismissed, shortNameList, showCard as showGetStarted, showSetupBanner, wasStarted as getStartedWasStarted } from './gettingStarted';
@@ -2805,6 +2806,7 @@ export const SpaceApp: React.FC<SpaceAppProps> = ({
   };
 
   const handleSelectTeam = (team: Team) => {
+    noteOpened('team', team.id);
     setOpenThreadId(null);
     setPage('chat');
     setPhoneView('chat');
@@ -2846,6 +2848,7 @@ export const SpaceApp: React.FC<SpaceAppProps> = ({
   const prepushReturnRef = useRef<{ channel: string; kwant: string } | null>(null);
 
   const handleSelectChannel = (channel: Channel) => {
+    noteOpened('channel', channel.id);
     prepushReturnRef.current = null;
     setOpenThreadId(null);
     setPage('chat');
@@ -2861,6 +2864,7 @@ export const SpaceApp: React.FC<SpaceAppProps> = ({
   };
 
   const handleSelectKwant = (kwant: Kwant) => {
+    noteOpened('bot', kwant.id);
     prepushReturnRef.current = null;
     setOpenThreadId(null);
     setPage('chat');
@@ -6590,6 +6594,12 @@ export const SpaceApp: React.FC<SpaceAppProps> = ({
             kwants={kwants}
             channels={channels}
             onJump={handleJump}
+            teams={teams}
+            missionBoard={missionBoard}
+            onOpenBot={handleSelectKwant}
+            onOpenTeam={handleSelectTeam}
+            onOpenChannel={handleSelectChannel}
+            onGoTo={(v) => applyViewRef.current(v)}
             onOpenNote={(kwantId, noteId) => {
               const k = kwants.find((x) => x.id === kwantId);
               if (k) openAgentSettings(k, 'memory', noteId);
