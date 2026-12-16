@@ -104,7 +104,8 @@ const RULED_PLUGINS = /\bsigned kwant out\b|\bon kwant Cloud\b/g;
 
 export function findBareWording() {
   const hits = [];
-  for (const file of files(src)) {
+  // i18n/words.ts translates the English already checked here; its Italian and German follow other words
+  for (const file of files(src).filter((f) => !/i18n\/(words|settingsWords)\.ts$/.test(f))) {
     const text = readFileSync(file, 'utf8');
     const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, file.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
     const visit = (node) => {
