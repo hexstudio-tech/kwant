@@ -7,12 +7,8 @@ import { AppErrorBoundary } from './components/AppErrorBoundary';
 import { installFileDropGuard } from './dragPreview';
 import { captureInstallPrompt, registerServiceWorker, trackAppHeight } from './pwa';
 import { watchAppearance } from './appearance';
-import './business/business.css';
-import './styles/motion.css';
-
-watchAppearance();
-void startLanguage();
-startMotion();
+import { startLanguage } from './language';
+import { startMotion } from './motion';
 import './styles/fonts.css';
 import './styles/generated/look.css';
 import './styles/modern.css';
