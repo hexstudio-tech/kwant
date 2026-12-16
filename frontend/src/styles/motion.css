@@ -1,0 +1,27 @@
+/* Small motions that make controls feel made, not generated. All of them stop under reduced motion. */
+
+/* Toggle squash: the knob stretches as it slides, then lands round. The `scale` property keeps
+   Tailwind's translate on `transform` untouched. */
+[role='switch'][aria-checked='true'] > span:only-child { animation: kw-squash-on 0.32s ease-out; }
+[role='switch'][aria-checked='false'] > span:only-child { animation: kw-squash-off 0.32s ease-out; }
+@keyframes kw-squash-on { 40% { scale: 1.45 0.8; } 75% { scale: 0.94 1.06; } }
+@keyframes kw-squash-off { 40% { scale: 1.45 0.8; } 75% { scale: 0.94 1.06; } }
+
+/* Origin-aware menu: it grows from where it was opened (motion.ts sets the origin). */
+[role='menu'][data-kw-origin] { animation: kw-menu-in 0.16s cubic-bezier(0.2, 0.9, 0.3, 1.2); transform-origin: var(--kw-origin, top left); }
+@keyframes kw-menu-in { from { opacity: 0; scale: 0.9; } }
+
+/* Magnetic button: it leans toward the pointer, its label leans further (motion.ts sets the vars). */
+[data-magnetic] { translate: var(--kw-mx, 0) var(--kw-my, 0); transition: translate 0.18s ease-out; }
+[data-magnetic] > * { translate: var(--kw-mx2, 0) var(--kw-my2, 0); transition: translate 0.18s ease-out; }
+
+/* Button to progress: a button with data-progress shows a bar filling inside it while it works. */
+[data-progress] { position: relative; overflow: hidden; }
+[data-progress]::after { content: ''; position: absolute; inset: auto 0 0 0; height: 100%; background: currentColor; opacity: 0.16; transform-origin: left; animation: kw-progress 2.4s cubic-bezier(0.1, 0.6, 0.3, 1) forwards; pointer-events: none; }
+@keyframes kw-progress { from { transform: scaleX(0); } to { transform: scaleX(0.92); } }
+
+@media (prefers-reduced-motion: reduce) {
+  [role='switch'] > span:only-child, [role='menu'][data-kw-origin] { animation: none; }
+  [data-magnetic], [data-magnetic] > * { translate: none; transition: none; }
+  [data-progress]::after { animation: none; transform: scaleX(0.5); }
+}
