@@ -7,6 +7,7 @@ import { AppErrorBoundary } from './components/AppErrorBoundary';
 import { installFileDropGuard } from './dragPreview';
 import { captureInstallPrompt, registerServiceWorker, trackAppHeight } from './pwa';
 import { watchAppearance } from './appearance';
+import { startLanguage } from './language';
 import './styles/fonts.css';
 import './styles/generated/look.css';
 import './styles/modern.css';
@@ -31,6 +32,7 @@ import './styles/messages.css';
 import './styles/plugins.css';
 
 watchAppearance();
+void startLanguage();
 registerServiceWorker();
 captureInstallPrompt();
 trackAppHeight();
