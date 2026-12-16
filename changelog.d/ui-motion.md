@@ -1,0 +1,1 @@
+- Small motions that make controls feel made: switches squash as they slide, menus grow from where you clicked, and some buttons lean toward the pointer. All stop under reduced motion.
