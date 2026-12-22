@@ -112,6 +112,10 @@ GSTREAMER_PLUGINS_DIR=/usr/lib64/gstreamer-1.0 GSTREAMER_HELPERS_DIR=/usr/libexe
   npx @tauri-apps/cli@2 build --bundles appimage
 ```
 
+That copies every plugin installed (264 on a desktop Fedora, a 255 MB AppImage; the release, built on a bare Ubuntu,
+is 128 MB). For a smaller one, point `GSTREAMER_PLUGINS_DIR` at a folder with only the plugins of
+`gstreamer1-plugins-base`, `gstreamer1-plugins-good` and PulseAudio.
+
 `tauri.linux.conf.json` (merged over `tauri.conf.json` on Linux only) sets the targets, the .deb's
 `Depends` (python3 and python3-venv for the Laya router; Tauri adds WebKitGTK, GTK and the tray
 library itself) and `Recommends` (zenity for the folder picker, xdg-utils for `xdg-open`). The

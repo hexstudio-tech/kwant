@@ -464,7 +464,11 @@ fn main() {
             _ => {}
         })
         .build(tauri::generate_context!())
-        .unwrap_or_else(|e| fatal(&format!("kwant couldn't open its window: {e}")));
+        .unwrap_or_else(|e| {
+            #[cfg(target_os = "linux")]
+            retry_after_a_closing_kwant(&e.to_string());
+            fatal(&format!("kwant couldn't open its window: {e}"))
+        });
 
     app.run(|handle, event| match event {
         #[cfg(target_os = "macos")]
@@ -592,6 +596,23 @@ fn fix_gstreamer_registry() {
         std::env::set_var("GST_PLUGIN_PATH_1_0", &plugins);
         std::env::set_var("GST_REGISTRY_1_0", &registry);
     }
+}
+
+/// A second launch while the running kwant is closing: it still owns the D-Bus name but is gone
+/// before it answers, and this launch would end with no window. Starts over once, a moment later,
+/// when the name is free; an error that stays is reported as usual.
+#[cfg(target_os = "linux")]
+fn retry_after_a_closing_kwant(error: &str) {
+    use std::os::unix::process::CommandExt;
+    const RETRIED: &str = "KWANT_RETRIED_START";
+    if !startup::running_kwant_left(error) || std::env::var_os(RETRIED).is_some() {
+        return;
+    }
+    tracing::warn!("the running kwant closed while this one asked it for its window: starting again");
+    std::thread::sleep(Duration::from_secs(1));
+    let Ok(exe) = std::env::current_exe() else { return };
+    let e = std::process::Command::new(exe).args(std::env::args_os().skip(1)).env(RETRIED, "1").exec();
+    tracing::error!(error = %e, "couldn't start again");
 }
 
 /// Starts kwant on its own runtime thread; the returned handle stops it.

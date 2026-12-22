@@ -177,6 +177,13 @@ pub fn appimage_can_play_media(appdir: Option<&Path>) -> bool {
         && ["libgstpulseaudio.so", "libgstpipewire.so", "libgstalsa.so"].iter().any(|p| has(p))
 }
 
+/// Whether the app's build failed because the kwant it found running left before it answered
+/// (tauri-plugin-single-instance's words over D-Bus's `NoReply`, or no owner of the name any more).
+#[cfg(target_os = "linux")]
+pub fn running_kwant_left(error: &str) -> bool {
+    error.contains("single-instance") && ["Error.NoReply", "Error.ServiceUnknown", "Error.NameHasNoOwner", "Error.Disconnected"].iter().any(|k| error.contains(k))
+}
+
 /// GStreamer keeps one plugin registry per user (`~/.cache/gstreamer-1.0`), keyed by each plugin's
 /// path. An AppImage is mounted at a new `/tmp/.mount_kwantXXXXXX` at every start, so every start
 /// found all its ~260 plugins new and scanned them again (seconds, at the first sound or dictation),
@@ -366,6 +373,17 @@ mod tests {
         let _ports = ports();
         let port = free_port().unwrap();
         assert_eq!(choose_port(port).unwrap(), PortChoice::Serve(port));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_kwant_that_left_is_told_from_other_errors() {
+        // the words in desktop-app.log when it happened
+        assert!(running_kwant_left(
+            "failed to initialize plugin `single-instance`: failed to forward arguments to the running instance: org.freedesktop.DBus.Error.NoReply: Remote peer disconnected"
+        ));
+        assert!(!running_kwant_left("failed to initialize plugin `single-instance`: failed to forward arguments to the running instance: org.freedesktop.DBus.Error.AccessDenied: no"));
+        assert!(!running_kwant_left("failed to initialize plugin `updater`: org.freedesktop.DBus.Error.NoReply"));
     }
 
     #[cfg(target_os = "linux")]
