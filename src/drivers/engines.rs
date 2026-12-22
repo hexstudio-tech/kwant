@@ -1433,7 +1433,7 @@ mod tests {
 
         let anthropic = serde_json::json!({"data":[
             {"id":"claude-fable-5-1","display_name":"Claude Fable 5.1","created_at":"2026-09-01T00:00:00Z"},
-            {"id":"claude-opus-5-5","display_name":"Claude Opus 5.5","created_at":"2026-08-01T00:00:00Z"}]});
+            {"id":"claude-opus-5-6","display_name":"Claude Opus 5.6","created_at":"2026-08-01T00:00:00Z"}]});
         let m = parse_api_models(EngineId::AnthropicApi, &anthropic);
         assert_eq!(m[0].label, "Claude Fable 5.1");
         assert!(m.iter().find(|x| x.id == super::super::api::DEFAULT_CLAUDE_MODEL).unwrap().default);
