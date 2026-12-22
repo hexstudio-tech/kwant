@@ -250,7 +250,7 @@ impl Database {
     /// Each model's median output speed over its newest [`SPEED_SAMPLE`] measured calls with at
     /// least [`SPEED_MIN_OUTPUT`] output tokens: output tokens over the whole call's time, so
     /// time to the first token counts. `key` names the model a recorded id belongs to (the
-    /// model catalog's `speed_key`: `opus` and `claude-opus-5-5` are one model). A model with
+    /// model catalog's `speed_key`: `opus` and `claude-opus-5-6` are one model). A model with
     /// no measured call isn't listed.
     pub async fn model_speeds(&self, key: impl Fn(&str) -> String) -> Result<Vec<ModelSpeed>, DbError> {
         let rows: Vec<(String, i64, i64)> = sqlx::query_as(

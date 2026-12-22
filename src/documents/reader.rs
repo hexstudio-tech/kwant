@@ -16,7 +16,7 @@ use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(180);
 /// The API model when the settings name none: it must see images.
-pub const DEFAULT_API_MODEL: &str = "claude-sonnet-5-5";
+pub const DEFAULT_API_MODEL: &str = "claude-sonnet-5-6";
 const MAX_TOKENS: u32 = 4000;
 /// A server read estimated over this many input tokens is refused before it is sent (Life spec,
 /// Lin review R3.6): far under the gateway's 100k, where the price is 5×.

@@ -1231,7 +1231,7 @@ impl Ctx<'_> {
         }
         out.push_str(
             "\nModels: \"auto\" lets kwnt pick; or an engine — claude, codex, grok, ollama, custom — optionally with a model, \
-            e.g. claude/claude-sonnet-5-5.\n",
+            e.g. claude/claude-sonnet-5-6.\n",
         );
         if profiles.is_empty() {
             out.push_str("Accounts: none in this space yet (the person adds them in Settings › This space › Apps & accounts).\n");

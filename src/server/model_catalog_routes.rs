@@ -221,9 +221,9 @@ mod tests {
     #[test]
     fn speed_comes_from_runs_under_the_catalog_id() {
         let engines = vec![engine(EngineId::Claude, vec![model("opus"), model("haiku")])];
-        let speeds = vec![ModelSpeed { model: "claude-opus-5-5".into(), tokens_per_s: 61.5, runs: 12 }];
+        let speeds = vec![ModelSpeed { model: "claude-opus-5-6".into(), tokens_per_s: 61.5, runs: 12 }];
         let all = offered(&engines, &[], &speeds);
-        assert_eq!(all[0].speed_tps, Some(61.5), "`opus` runs are claude-opus-5-5's");
+        assert_eq!(all[0].speed_tps, Some(61.5), "`opus` runs are claude-opus-5-6's");
         assert_eq!(all[1].speed_tps, None);
     }
 
@@ -232,8 +232,8 @@ mod tests {
         let engines = vec![engine(EngineId::Claude, vec![model("opus"), model("sonnet")])];
         let speeds = |opus: usize, sonnet: usize| {
             vec![
-                ModelSpeed { model: "claude-opus-5-5".into(), tokens_per_s: 61.5, runs: opus },
-                ModelSpeed { model: "claude-sonnet-5-5".into(), tokens_per_s: 88.0, runs: sonnet },
+                ModelSpeed { model: "claude-opus-5-6".into(), tokens_per_s: 61.5, runs: opus },
+                ModelSpeed { model: "claude-sonnet-5-6".into(), tokens_per_s: 88.0, runs: sonnet },
             ]
         };
         let four = offered(&engines, &[], &speeds(4, 1));
